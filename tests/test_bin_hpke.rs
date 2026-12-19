@@ -34,7 +34,7 @@ fn hpke_encrypt() {
     dbg!(&output);
 
     assert_eq!(output.exit_code, 0);
-    assert!(!output.stdout.is_empty());
+    assert_ne!(output.stdout, "");
     assert!(output.stdout.base64_decode().is_ok());
 }
 
