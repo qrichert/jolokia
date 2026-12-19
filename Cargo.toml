@@ -25,16 +25,16 @@ aead = { version = "0.6.1", features = ["getrandom"] }
 # STREAM online authenticated encryption construction.
 aead-stream = { version = "0.6.0", features = ["alloc"] }
 # Human-readable encryption.
-base64 = "0.23.0"
+base64 = "0.23.1"
 # ChaCha20-Poly1305 algorithm implementation.
 chacha20poly1305 = "0.11.0"
 # HPKE scheme implementation.
-hpke = "0.14.0"
+hpke = "0.15.3"
 # Output text through a pager.
-lessify = "0.6.0"
+lessify = "0.7.0"
 # Zeroize secrets.
 secrecy = "0.10.3"
 
 [dev-dependencies]
 # Checksums.
-blake3 = "1.8.5"
+blake3 = "1.8.9"
