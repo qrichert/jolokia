@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "jolokia"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "aead",
  "aead-stream",

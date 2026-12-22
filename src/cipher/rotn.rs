@@ -20,8 +20,10 @@ impl Cipher for RotN {
         let key = extract_n_from_key_or_fail(key)?;
 
         let mut buffer = [0u8; 4096];
-        // TODO: Handle errors like in chacha decrypt(), same for chacha encrypt().
-        while let Ok(n) = reader.read(&mut buffer) {
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| Error::Read(e.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -45,8 +47,10 @@ impl Cipher for RotN {
         let key = extract_n_from_key_or_fail(key)?;
 
         let mut buffer = [0u8; 4096];
-        // TODO: Handle errors like in chacha decrypt(), same for chacha encrypt().
-        while let Ok(n) = reader.read(&mut buffer) {
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| Error::Read(e.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -132,7 +136,18 @@ fn rotate(character: u8, rot: i16) -> u8 {
 
 #[cfg(test)]
 pub mod tests {
+    use std::io;
+
     use super::*;
+
+    /// Reader whose underlying source is broken.
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk failure"))
+        }
+    }
 
     #[test]
     fn rot_encrypt_with_n_is_correct() {
@@ -214,5 +229,27 @@ pub mod tests {
                 "Failed for key {key}: round-trip mismatch",
             );
         }
+    }
+
+    #[test]
+    fn rot_encrypt_stream_propagates_read_errors() {
+        let mut reader = b"attack".as_slice().chain(FailingReader);
+
+        let error = RotN
+            .encrypt_stream(&[5], &mut reader, &mut Vec::new())
+            .unwrap_err();
+
+        assert_eq!(error, Error::Read("disk failure".to_string()));
+    }
+
+    #[test]
+    fn rot_decrypt_stream_propagates_read_errors() {
+        let mut reader = b"fyyfhp".as_slice().chain(FailingReader);
+
+        let error = RotN
+            .decrypt_stream(&[5], &mut reader, &mut Vec::new())
+            .unwrap_err();
+
+        assert_eq!(error, Error::Read("disk failure".to_string()));
     }
 }

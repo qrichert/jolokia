@@ -83,7 +83,13 @@ impl Cipher for ChaCha20Poly1305 {
         let mut encryptor = EncryptorBE32::from_aead(cipher, (&nonce_prefix).into());
 
         let mut buffer = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buffer) {
+        loop {
+            // SECURITY: A read error must return before the EOF marker
+            // is written, or incomplete input would be accepted as a
+            // complete stream during decryption.
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| Error::Read(e.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -187,11 +193,20 @@ impl Cipher for ChaCha20Poly1305 {
 
 #[cfg(test)]
 pub mod tests {
-    use std::io::Cursor;
+    use std::io::{self, Cursor};
 
     use super::*;
 
     use crate::traits::Base64Decode;
+
+    /// Reader whose underlying source is broken.
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk failure"))
+        }
+    }
 
     // Note: We can't really test encryption alone, because the result
     // is not deteministic (the nonce prevents identical plaintexts from
@@ -297,5 +312,35 @@ pub mod tests {
         dbg!(&decrypted);
 
         assert_eq!(decrypted, "hello, world!".repeat(320));
+    }
+
+    #[test]
+    fn chacha_encrypt_stream_propagates_read_errors() {
+        let key = "aZZfFANQlAtS5jxyyzHh0R8BWpHGDR2iqsBqROXzPkQ"
+            .base64_decode()
+            .unwrap();
+        let mut reader = b"attack".as_slice().chain(FailingReader);
+
+        let error = ChaCha20Poly1305
+            .encrypt_stream(&key, &mut reader, &mut Vec::new())
+            .unwrap_err();
+
+        assert_eq!(error, Error::Read("disk failure".to_string()));
+    }
+
+    #[test]
+    fn chacha_encrypt_stream_does_not_mark_eof_after_read_error() {
+        let key = "aZZfFANQlAtS5jxyyzHh0R8BWpHGDR2iqsBqROXzPkQ"
+            .base64_decode()
+            .unwrap();
+        let mut reader = b"attack".as_slice().chain(FailingReader);
+
+        let mut encrypted = Vec::new();
+        _ = ChaCha20Poly1305.encrypt_stream(&key, &mut reader, &mut encrypted);
+
+        // The key is correct, so only the missing EOF marker can make
+        // decryption fail with a read error.
+        let result = ChaCha20Poly1305.decrypt(&key, &encrypted);
+        assert!(matches!(result, Err(Error::Read(_))), "{result:?}");
     }
 }
