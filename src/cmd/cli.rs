@@ -153,13 +153,13 @@ impl Args {
                     // in `argv`.
                 }
                 "-r" | "--raw" if some_command && !is_keygen => args.raw = true,
-                "-o" | "--output" if some_command && !some_output => {
+                "-o" | "--output" if some_command && !is_keygen && !some_output => {
                     let Some(file) = cli_args.next() else {
                         return Err(format!("Expected file name after '{}'", arg.as_ref()));
                     };
                     args.output = Output::File(PathBuf::from(file.as_ref()));
                 }
-                "-f" | "--file" if some_command && !some_message => {
+                "-f" | "--file" if some_command && !is_keygen && !some_message => {
                     let Some(file) = cli_args.next() else {
                         return Err(format!("Expected file name after '{}'", arg.as_ref()));
                     };
@@ -288,6 +288,18 @@ mod tests {
     fn second_command_does_not_override_keygen() {
         let err = Args::build_from_args(["keygen", "encrypt"].iter()).unwrap_err();
         assert!(err.contains("'encrypt'"));
+    }
+
+    #[test]
+    fn command_keygen_rejects_output_file() {
+        let err = Args::build_from_args(["keygen", "-o", "my.key"].iter()).unwrap_err();
+        assert!(err.contains("'-o'"));
+    }
+
+    #[test]
+    fn command_keygen_rejects_input_file() {
+        let err = Args::build_from_args(["keygen", "-f", "message.txt"].iter()).unwrap_err();
+        assert!(err.contains("'-f'"));
     }
 
     #[test]
