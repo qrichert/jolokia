@@ -61,7 +61,7 @@ fn execute_command(command: cli::Command, args: &cli::Args) -> Result<(), String
     let add_newline = args.output == cli::Output::Stdout;
 
     match command {
-        cli::Command::KeyGen => cmd::keygen(cipher.as_ref(), add_newline),
+        cli::Command::KeyGen => cmd::keygen(cipher.as_ref(), io::stdout(), add_newline),
         cli::Command::Encrypt | cli::Command::Decrypt => {
             let is_in_place = is_input_file_used_for_output(args);
 

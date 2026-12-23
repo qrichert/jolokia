@@ -1,36 +1,40 @@
 pub mod cli;
 pub mod ui;
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 use secrecy::{ExposeSecret, zeroize::Zeroizing};
 
 use jolokia::base64::{Base64Sink, Base64Source};
 use jolokia::traits::{Base64Decode, Base64Encode, Cipher, Error, GeneratedKey};
 
-#[allow(clippy::unnecessary_wraps)] // Keep return type consistent.
-pub fn keygen(cipher: &dyn Cipher, add_newline: bool) -> Result<(), String> {
+pub fn keygen<W: Write>(
+    cipher: &dyn Cipher,
+    mut output: W,
+    add_newline: bool,
+) -> Result<(), String> {
     match cipher.generate_key() {
         GeneratedKey::Symmetric(key) => {
             let key = Zeroizing::new(key.expose_secret().base64_encode());
-            print!("{}", key.as_str());
+            write!(output, "{}", key.as_str()).map_err(|e| write_error(&e))?;
         }
         GeneratedKey::Asymmetric { private, public } => {
             let public = Zeroizing::new(public.expose_secret().base64_encode());
             let private = Zeroizing::new(private.expose_secret().base64_encode());
             eprintln!("Public:");
-            println!("{}", public.as_str());
+            writeln!(output, "{}", public.as_str()).map_err(|e| write_error(&e))?;
             eprintln!("Private:");
-            print!("{}", private.as_str());
+            write!(output, "{}", private.as_str()).map_err(|e| write_error(&e))?;
         }
         GeneratedKey::None => {
             return Err("The selected algorithm does not generate keys.".to_string());
         }
     }
     if add_newline {
-        println!();
+        writeln!(output).map_err(|e| write_error(&e))?;
     }
-    Ok(())
+
+    flush_output(&mut output)
 }
 
 pub fn encrypt<R: Read, W: Write>(
@@ -52,8 +56,7 @@ pub fn encrypt<R: Read, W: Write>(
         cipher
             .encrypt_stream(&key, &mut plaintext, &mut sink)
             .map_err(|e| e.to_string())?;
-        sink.finish()
-            .map_err(|e| Error::Write(e.to_string()).to_string())?;
+        sink.finish().map_err(|e| write_error(&e))?;
     }
 
     if add_newline && !cipher.terminates_output() {
@@ -97,16 +100,16 @@ fn decode_base64_key(key: &[u8]) -> Result<Vec<u8>, String> {
 /// Buffered writers also do this when dropped, but they ignore errors
 /// then, so a truncated output would pass for a complete one.
 fn flush_output(output: &mut impl Write) -> Result<(), String> {
-    output
-        .flush()
-        .map_err(|e| Error::Write(e.to_string()).to_string())
+    output.flush().map_err(|e| write_error(&e))
+}
+
+fn write_error(reason: &io::Error) -> String {
+    Error::Write(reason.to_string()).to_string()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
-    use jolokia::cipher::RotN;
+    use jolokia::cipher::{ChaCha20Poly1305, Hpke, RotN};
 
     use super::*;
 
@@ -123,6 +126,56 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Writer whose underlying destination is full after one write.
+    #[derive(Default)]
+    struct OneWriteWriter {
+        is_full: bool,
+    }
+
+    impl Write for OneWriteWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.is_full {
+                return Err(io::Error::other("disk full"));
+            }
+            self.is_full = true;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn keygen_reports_failed_immediate_write() {
+        let error = keygen(&ChaCha20Poly1305, FailingWriter, false).unwrap_err();
+
+        assert_eq!(error, "Could not write to output: disk full");
+    }
+
+    #[test]
+    fn keygen_symmetric_reports_failed_final_write() {
+        // `BufWriter` holds the output back until it is flushed.
+        let output = io::BufWriter::new(FailingWriter);
+
+        let error = keygen(&ChaCha20Poly1305, output, false).unwrap_err();
+
+        assert_eq!(error, "Could not write to output: disk full");
+    }
+
+    #[test]
+    fn keygen_asymmetric_reports_lost_private_key() {
+        // Like stdout, `LineWriter` writes the public key right away,
+        // because it ends with a newline, but holds the private key
+        // back until it is flushed. There is only room for the public
+        // key.
+        let output = io::LineWriter::new(OneWriteWriter::default());
+
+        let error = keygen(&Hpke, output, false).unwrap_err();
+
+        assert_eq!(error, "Could not write to output: disk full");
     }
 
     #[test]
