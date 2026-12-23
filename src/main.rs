@@ -344,18 +344,18 @@ Key:
   To use the key, pass it as `--key` or `-k`:
 
       {h}${rt} {bin} encrypt \"foo\" --key hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w
-      Q0gyMAGSwlWJdALzAAAAE448viN3l+rwa7W4RdkRI0V/VckAAAAA
+      Q0gyMAFPyz12OEGLJHsKMEsKnej8b4oZwurrV+9WJVA9a2YMZL+AE8DcKg
 
   Or as an environment variable (but `--key` has precedence):
 
       {h}${rt} export {key_env_var}=hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w
       {h}${rt} {bin} encrypt \"foo\"
-      Q0gyMAGSwlWJdALzAAAAE448viN3l+rwa7W4RdkRI0V/VckAAAAA
+      Q0gyMAFPyz12OEGLJHsKMEsKnej8b4oZwurrV+9WJVA9a2YMZL+AE8DcKg
 
   The key can also be the name of a file that contains a key:
 
       {h}${rt} echo hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w > /secrets/{bin}.key
-      {h}${rt} {bin} decrypt --key /secrets/{bin}.key Q0gyMAGSwlWJdALzAAAAE448viN3l+rwa7W4RdkRI0V/VckAAAAA
+      {h}${rt} {bin} decrypt --key /secrets/{bin}.key Q0gyMAFPyz12OEGLJHsKMEsKnej8b4oZwurrV+9WJVA9a2YMZL+AE8DcKg
       foo
 
   To set a key permanently, the recommended solution is to point the
@@ -368,17 +368,17 @@ Message:
   The message can be passed on the command line:
 
       {h}${rt} {bin} encrypt \"bar\"
-      Q0gyMAHPNRsLieAOAAAAE/ssTCh2zCm73t+aQf9aKNepgPkAAAAA
+      Q0gyMAEFdo/eLlkTjU/fgPtNQ+Y1Zjp5weGqotDqbIVmtj5EV5O7M+G4Fg
 
   Or from a file:
 
       {h}${rt} {bin} encrypt --file bar.txt
-      Q0gyMAHPNRsLieAOAAAAE/ssTCh2zCm73t+aQf9aKNepgPkAAAAA
+      Q0gyMAEFdo/eLlkTjU/fgPtNQ+Y1Zjp5weGqotDqbIVmtj5EV5O7M+G4Fg
 
   Or via `stdin` (but the command line has precedence):
 
       {h}${rt} cat bar.txt | {bin} encrypt
-      Q0gyMAHPNRsLieAOAAAAE/ssTCh2zCm73t+aQf9aKNepgPkAAAAA
+      Q0gyMAEFdo/eLlkTjU/fgPtNQ+Y1Zjp5weGqotDqbIVmtj5EV5O7M+G4Fg
 
   By definition, you can round-trip it:
 

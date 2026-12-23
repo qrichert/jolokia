@@ -44,7 +44,7 @@ fn chacha_decrypt() {
         "chacha",
         "-k",
         "9zcb2kyrHdHG0w7yGUs7dcYK7YWKAuatm77FgoLoO2A",
-        "Q0gyMAE+uvjw+kK0AAAAKiWpFnhyfdVM5v6z0a2g5eEEVM2FaqguZxjjF7g2CYSncAcmpACrlLkCpQAAAAA",
+        "Q0gyMAFZkoavmaPt4T1rx0tk1MEUcwxP87/20KZWRcct83NRrzra8k0agjW/+DL7mIPVdaD1n5GXbGVvGzRuhDAI",
     ]);
 
     dbg!(&output);

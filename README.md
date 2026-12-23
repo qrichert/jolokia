@@ -14,16 +14,16 @@ $ jolokia keygen
 hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w
 
 $ jolokia encrypt "hello, world!" --key hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w
-Q0gyMAGnAk2xt/+cAAAAHYUv/WBO+VxMGHodIL0Qzjbtnv/LPpQd3CCcYW0kAAAAAA
+Q0gyMAEg/uOGFR2ta8m/Xh7ow2vlgUnADD7iiNi2zgyZQr1wSjQyYbfTJG4f6l1Q+4P81Es
 
 # Same as passing `--key`.
 $ export JOLOKIA_CIPHER_KEY=hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w
 
-$ jolokia decrypt Q0gyMAGnAk2xt/+cAAAAHYUv/WBO+VxMGHodIL0Qzjbtnv/LPpQd3CCcYW0kAAAAAA
+$ jolokia decrypt Q0gyMAEg/uOGFR2ta8m/Xh7ow2vlgUnADD7iiNi2zgyZQr1wSjQyYbfTJG4f6l1Q+4P81Es
 hello, world!
 
 # The key can be stored inside a file as well.
-$ jolokia decrypt --key /secrets/jolokia.key Q0gyMAGnAk2xt/+cAAAAHYUv/WBO+VxMGHodIL0Qzjbtnv/LPpQd3CCcYW0kAAAAAA
+$ jolokia decrypt --key /secrets/jolokia.key Q0gyMAEg/uOGFR2ta8m/Xh7ow2vlgUnADD7iiNi2zgyZQr1wSjQyYbfTJG4f6l1Q+4P81Es
 hello, world!
 ```
 
@@ -114,7 +114,7 @@ To use the key, pass it as `--key` or `-k`:
 
 ```console
 $ jolokia encrypt "foo" --key hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w
-Q0gyMAGSwlWJdALzAAAAE448viN3l+rwa7W4RdkRI0V/VckAAAAA
+Q0gyMAFPyz12OEGLJHsKMEsKnej8b4oZwurrV+9WJVA9a2YMZL+AE8DcKg
 ```
 
 Or as an environment variable (but `--key` has precedence):
@@ -122,14 +122,14 @@ Or as an environment variable (but `--key` has precedence):
 ```console
 $ export JOLOKIA_CIPHER_KEY=hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w
 $ jolokia encrypt "foo"
-Q0gyMAGSwlWJdALzAAAAE448viN3l+rwa7W4RdkRI0V/VckAAAAA
+Q0gyMAFPyz12OEGLJHsKMEsKnej8b4oZwurrV+9WJVA9a2YMZL+AE8DcKg
 ```
 
 The key can also be the name of a file that contains a key:
 
 ```console
 $ echo hNbaua5cGlUNsEp4HSUTSJG7gl5IURQiTvnABzhFW4w > /secrets/jolokia.key
-$ jolokia decrypt --key /secrets/jolokia.key Q0gyMAGSwlWJdALzAAAAE448viN3l+rwa7W4RdkRI0V/VckAAAAA
+$ jolokia decrypt --key /secrets/jolokia.key Q0gyMAFPyz12OEGLJHsKMEsKnej8b4oZwurrV+9WJVA9a2YMZL+AE8DcKg
 foo
 ```
 
@@ -147,21 +147,21 @@ The message can be passed on the command line:
 
 ```console
 $ jolokia encrypt "bar"
-Q0gyMAHPNRsLieAOAAAAE/ssTCh2zCm73t+aQf9aKNepgPkAAAAA
+Q0gyMAEFdo/eLlkTjU/fgPtNQ+Y1Zjp5weGqotDqbIVmtj5EV5O7M+G4Fg
 ```
 
 Or from a file:
 
 ```console
 $ jolokia encrypt --file bar.txt
-Q0gyMAHPNRsLieAOAAAAE/ssTCh2zCm73t+aQf9aKNepgPkAAAAA
+Q0gyMAEFdo/eLlkTjU/fgPtNQ+Y1Zjp5weGqotDqbIVmtj5EV5O7M+G4Fg
 ```
 
 Or via `stdin` (but the command line has precedence):
 
 ```console
 $ cat bar.txt | jolokia encrypt
-Q0gyMAHPNRsLieAOAAAAE/ssTCh2zCm73t+aQf9aKNepgPkAAAAA
+Q0gyMAEFdo/eLlkTjU/fgPtNQ+Y1Zjp5weGqotDqbIVmtj5EV5O7M+G4Fg
 ```
 
 By definition, you can round-trip it:

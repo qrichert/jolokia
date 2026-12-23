@@ -46,7 +46,7 @@ fn hpke_decrypt() {
         "hpke",
         "-k",
         "KkQpXGsXQTmGD0UI0Z8wejnmw8UAg+YRMgviV1x+abA",
-        "SFBLRQEAIF8k55ZEOO6wlScUZSntiWqT1dP1T/bMhywp3kEkxQB5Q0gyMAHU1a6oIPlVAAAAKlbKzpjJk0EHu/6gTn/7DllxCLS74Gvad+MojxSnkQFr/PlfB6iToal23AAAAAA",
+        "SFBLRQEAIH9VmJPW5MaY9N0m/3CNQ11oDEW/NwV4cSMrHi06Ja0VQ0gyMAEVVwLOtpK65rbgxy/Nu8EUkFZPE644Li0QyFSNeU8Z0JJ4gGBdnoGv/c/bZ6J2kp5Jq4f0Axsqh3aiGDEu",
     ]);
 
     dbg!(&output);

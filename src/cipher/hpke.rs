@@ -8,8 +8,8 @@
 //! - **HKDF-SHA256**: Key Derivation Function (KDF). Expands the shared
 //!   secret into cryptographic keys.
 //! - **ChaCha20-Poly1305**: Authenticated Encryption with Associated
-//!   Data (AEAD). Encrypts the actual message data in authenticated
-//!   chunks.
+//!   Data (AEAD). Its XChaCha20-Poly1305 variant encrypts the actual
+//!   message data in authenticated chunks.
 //!
 //! # Message Format
 //!
@@ -35,8 +35,10 @@
 //!   chunking, nonce structure, and framing.
 //!
 //! - The derived symmetric key is unique per encryption via a fresh
-//!   ephemeral keypair, providing forward secrecy. Only the
-//!   encapsulated key and ciphertext are sent.
+//!   ephemeral keypair. This does not provide forward secrecy: anyone
+//!   who obtains the recipient's private key can decrypt all messages
+//!   encrypted for it, including past ones. Only the encapsulated key
+//!   and ciphertext are sent.
 //!
 //! - Decryption requires the recipient's X25519 private key and the
 //!   encapsulated key to derive the shared symmetric key.
@@ -94,12 +96,14 @@ impl Cipher for Hpke {
         // recipient (the decryptor) to derive the same symmetric key
         // on his side.
         //
-        // Why ephemeral? Forward secrecy. If the recipient's private
-        // key ever gets compromised, passed and future messages will
-        // still be safe because the derived symmetric key will be
-        // _unique_ to that session/message. If not for the ephemeral
-        // keypair, we would always use the _same_ symmetric key,
-        // breaking forward secrecy.
+        // Why ephemeral? It makes the derived symmetric key _unique_ to
+        // that session/message. If not for the ephemeral keypair, we
+        // would always use the _same_ symmetric key.
+        //
+        // SECURITY: This is not forward secrecy. The recipient's
+        // private key and the public key sent along are enough to
+        // derive the symmetric key. If the private key ever gets
+        // compromised, past and future messages can be decrypted.
         let (encapsulated_public_key, encryption_context) =
             hpke::setup_sender::<ChaCha20Poly1305_, HkdfSha256, X25519HkdfSha256>(
                 &OpModeS::Base,
@@ -328,5 +332,26 @@ pub mod tests {
         dbg!(&decrypted);
 
         assert_eq!(decrypted, "hello, world!".repeat(320));
+    }
+
+    #[test]
+    fn hpke_decrypt_rejects_truncated_message() {
+        let public_key = "lNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
+            .base64_decode()
+            .unwrap();
+        let private_key = "caEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
+            .base64_decode()
+            .unwrap();
+        let encrypted = Hpke.encrypt(&public_key, &[b'a'; 10_000]).unwrap();
+
+        // HPKE header, key length and key, then ChaCha20-Poly1305
+        // header, nonce prefix and first chunk.
+        let first_chunk_end = (5 + 2 + 32) + (5 + 19) + (4096 + 16);
+
+        let error = Hpke
+            .decrypt(&private_key, &encrypted[..first_chunk_end])
+            .unwrap_err();
+
+        assert_eq!(error, Error::Decrypt);
     }
 }

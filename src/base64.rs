@@ -116,33 +116,41 @@ impl<'a, R: Read> NewlineTrimmer<'a, R> {
 
 impl<T: Read> Read for NewlineTrimmer<'_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut n = self.reader.read(buf)?;
+        loop {
+            let mut n = self.reader.read(buf)?;
+            let is_eof = n == 0;
 
-        if self.is_trimmed {
-            // Trimming is only allowed _once_ at the end.
-            //
-            // If we are here, it means we are reading _again_ after
-            // trimming. This is an error in the input, unless:
-            //
-            // - We read 0 bytes (EOF).
-            // - We read more `\n`s.
-            //
-            // Anything else is invalid.
-            if buf[..n].iter().any(|&c| c != b'\n') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Unexpected data after final newline",
-                ));
+            if self.is_trimmed {
+                // Trimming is only allowed _once_ at the end.
+                //
+                // If we are here, it means we are reading _again_ after
+                // trimming. This is an error in the input, unless:
+                //
+                // - We read 0 bytes (EOF).
+                // - We read more `\n`s.
+                //
+                // Anything else is invalid.
+                if buf[..n].iter().any(|&c| c != b'\n') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unexpected data after final newline",
+                    ));
+                }
+            }
+
+            // Trim trailing `\n`s and remember it.
+            while n > 0 && buf[n - 1] == b'\n' {
+                n -= 1;
+                self.is_trimmed = true;
+            }
+
+            // Returning 0 means EOF, so after reading nothing but
+            // `\n`s, keep reading. Otherwise, whatever follows them
+            // would be ignored instead of being an error.
+            if n > 0 || is_eof {
+                return Ok(n);
             }
         }
-
-        // Trim trailing `\n`s and remember it.
-        while n > 0 && buf[n - 1] == b'\n' {
-            n -= 1;
-            self.is_trimmed = true;
-        }
-
-        Ok(n)
     }
 }
 
@@ -302,5 +310,32 @@ pub mod tests {
         let error = base64_sink.finish().unwrap_err();
 
         assert_eq!(error.to_string(), "disk full");
+    }
+
+    #[test]
+    fn base64_source_rejects_data_after_separately_read_newline() {
+        // `chain()` makes each part a read of its own. The first one is
+        // complete base64 (a multiple of 4 characters), so the decoder
+        // has nothing left to decode when it reads the newline.
+        let mut encoded = b"aGVsbG8h"
+            .chain(b"\n".as_slice())
+            .chain(b"aGVsbG8h".as_slice());
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let error = base64_source.read_to_end(&mut Vec::new()).unwrap_err();
+
+        assert_eq!(error.to_string(), "Unexpected data after final newline");
+    }
+
+    #[test]
+    fn base64_source_accepts_separately_read_newlines() {
+        // `chain()` makes each part a read of its own.
+        let mut encoded = b"aGVsbG8".chain(b"\n".as_slice()).chain(b"\n\n".as_slice());
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let mut decoded = Vec::new();
+        base64_source.read_to_end(&mut decoded).unwrap();
+
+        assert_eq!(decoded, b"hello");
     }
 }
