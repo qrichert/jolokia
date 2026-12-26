@@ -9,6 +9,8 @@ pub enum Error {
     Decrypt,
     Algorithm,
     Key,
+    PrivateKeyForEncryption,
+    PublicKeyForDecryption,
     Base64Decode(String),
     Read(String),
     Write(String),
@@ -28,6 +30,12 @@ You are likely using the wrong key, or the data is corrupted."
             ),
             Self::Algorithm => write!(f, "Incompatible cipher algorithm."),
             Self::Key => write!(f, "The key is not compatible with the algorithm."),
+            Self::PrivateKeyForEncryption => {
+                write!(f, "This is a private key. Encrypt with the public key.")
+            }
+            Self::PublicKeyForDecryption => {
+                write!(f, "This is a public key. Decrypt with the private key.")
+            }
             Self::Base64Decode(reason) => write!(f, "Could not decode base64: {reason}"),
             Self::Read(reason) => write!(f, "Could not read from input: {reason}"),
             Self::Write(reason) => write!(f, "Could not write to output: {reason}"),
@@ -181,6 +189,22 @@ mod tests {
         assert_eq!(
             Error::Key.to_string(),
             "The key is not compatible with the algorithm."
+        );
+    }
+
+    #[test]
+    fn error_private_key_for_encryption_display() {
+        assert_eq!(
+            Error::PrivateKeyForEncryption.to_string(),
+            "This is a private key. Encrypt with the public key."
+        );
+    }
+
+    #[test]
+    fn error_public_key_for_decryption_display() {
+        assert_eq!(
+            Error::PublicKeyForDecryption.to_string(),
+            "This is a public key. Decrypt with the private key."
         );
     }
 

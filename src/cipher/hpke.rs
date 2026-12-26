@@ -11,6 +11,18 @@
 //!   Data (AEAD). Its XChaCha20-Poly1305 variant encrypts the actual
 //!   message data in authenticated chunks.
 //!
+//! # Keys
+//!
+//! Each key is 35 bytes, or 47 characters in unpadded base64.
+//!
+//! ```text
+//! [ label (3) ][ X25519 key (32) ]
+//! ```
+//!
+//! The first four base64 characters are `pubk` for a public key or
+//! `priv` for a private key. The remaining 43 encode the X25519 key
+//! passed to HPKE.
+//!
 //! # Message Format
 //!
 //! All ciphertexts begin with a **5-byte header**:
@@ -57,6 +69,12 @@ use secrecy::{SecretSlice, zeroize::Zeroizing};
 use crate::cipher::ChaCha20Poly1305;
 use crate::traits::{self, Cipher, Error, GeneratedKey};
 
+// Encodes as `pubk` in base64.
+const PUBLIC_KEY_LABEL: &[u8; 3] = &[0xa6, 0xe6, 0xe4];
+// Encodes as `priv` in base64.
+const PRIVATE_KEY_LABEL: &[u8; 3] = &[0xa6, 0xb8, 0xaf];
+const LABELED_KEY_LEN: usize = 3 + 32;
+
 // Contains algorithm name (4-bytes) and version (1-byte).
 const HEADER: &[u8; 5] = b"HPKE\x01";
 
@@ -69,12 +87,12 @@ const EXPORT_LABEL: &[u8] = b"stream";
 pub struct Hpke;
 
 impl Cipher for Hpke {
-    /// Generate an X25519 32-byte (256-bit) keypair.
+    /// Generate an X25519 keypair and label each 32-byte (256-bit) key.
     fn generate_key(&self) -> GeneratedKey {
         let (sk, pk) = <X25519HkdfSha256 as Kem>::gen_keypair();
         GeneratedKey::Asymmetric {
-            public: SecretSlice::from(pk.to_bytes().to_vec()),
-            private: SecretSlice::from(sk.to_bytes().to_vec()),
+            public: SecretSlice::from([PUBLIC_KEY_LABEL, pk.to_bytes().as_slice()].concat()),
+            private: SecretSlice::from([PRIVATE_KEY_LABEL, sk.to_bytes().as_slice()].concat()),
         }
     }
 
@@ -84,6 +102,19 @@ impl Cipher for Hpke {
         reader: &mut dyn Read,
         writer: &mut dyn Write,
     ) -> traits::Result<()> {
+        // SECURITY: `hpke` parses any 32 bytes as an X25519 public key.
+        // Without the label, a private key would encrypt the message
+        // for a key pair nobody has.
+        if public_key.len() != LABELED_KEY_LEN {
+            return Err(Error::Key);
+        }
+        if public_key.starts_with(PRIVATE_KEY_LABEL) {
+            return Err(Error::PrivateKeyForEncryption);
+        }
+        let public_key = public_key
+            .strip_prefix(PUBLIC_KEY_LABEL)
+            .ok_or(Error::Key)?;
+
         // Recipient's public key.
         let public_key = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(public_key)
             .map_err(|_| Error::Encrypt)?;
@@ -162,6 +193,16 @@ impl Cipher for Hpke {
             ));
         }
 
+        if private_key.len() != LABELED_KEY_LEN {
+            return Err(Error::Key);
+        }
+        if private_key.starts_with(PUBLIC_KEY_LABEL) {
+            return Err(Error::PublicKeyForDecryption);
+        }
+        let private_key = private_key
+            .strip_prefix(PRIVATE_KEY_LABEL)
+            .ok_or(Error::Key)?;
+
         // Recipient's private key.
         let private_key = <X25519HkdfSha256 as Kem>::PrivateKey::from_bytes(private_key)
             .map_err(|_| Error::Decrypt)?;
@@ -220,9 +261,103 @@ impl Cipher for Hpke {
 pub mod tests {
     use std::io::Cursor;
 
+    use secrecy::ExposeSecret;
+
     use super::*;
 
-    use crate::traits::Base64Decode;
+    use crate::traits::{Base64Decode, Base64Encode};
+
+    #[test]
+    fn hpke_generate_key_labels_public_key() {
+        let key = Hpke.generate_key();
+        let public_key = key.get_asymmetric_public().expose_secret().base64_encode();
+
+        assert!(public_key.starts_with("pubk"));
+        assert_eq!(public_key.len(), 47);
+    }
+
+    #[test]
+    fn hpke_generate_key_labels_private_key() {
+        let key = Hpke.generate_key();
+        let private_key = key.get_asymmetric_private().expose_secret().base64_encode();
+
+        assert!(private_key.starts_with("priv"));
+        assert_eq!(private_key.len(), 47);
+    }
+
+    #[test]
+    fn hpke_generate_key_keeps_standard_keys_after_labels() {
+        let key = Hpke.generate_key();
+        let public_key = key.get_asymmetric_public().expose_secret();
+        let private_key = key.get_asymmetric_private().expose_secret();
+
+        let public_key =
+            <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&public_key[3..]).unwrap();
+        let private_key =
+            <X25519HkdfSha256 as Kem>::PrivateKey::from_bytes(&private_key[3..]).unwrap();
+
+        assert_eq!(
+            <X25519HkdfSha256 as Kem>::sk_to_pk(&private_key),
+            public_key
+        );
+    }
+
+    #[test]
+    fn hpke_encrypt_rejects_private_key() {
+        let key = Hpke.generate_key();
+        let private_key = key.get_asymmetric_private().expose_secret();
+
+        let error = Hpke.encrypt(private_key, b"hello").unwrap_err();
+
+        assert_eq!(error, Error::PrivateKeyForEncryption);
+    }
+
+    #[test]
+    fn hpke_decrypt_rejects_public_key() {
+        let key = Hpke.generate_key();
+        let public_key = key.get_asymmetric_public().expose_secret();
+
+        let error = Hpke.decrypt(public_key, b"").unwrap_err();
+
+        assert_eq!(error, Error::PublicKeyForDecryption);
+    }
+
+    #[test]
+    fn hpke_encrypt_rejects_unlabeled_key() {
+        let error = Hpke.encrypt(&[7; 32], b"hello").unwrap_err();
+
+        assert_eq!(error, Error::Key);
+    }
+
+    #[test]
+    fn hpke_decrypt_rejects_unlabeled_key() {
+        let error = Hpke.decrypt(&[7; 32], b"").unwrap_err();
+
+        assert_eq!(error, Error::Key);
+    }
+
+    #[test]
+    fn hpke_encrypt_rejects_labeled_key_of_wrong_length() {
+        let key = "priv".base64_decode().unwrap();
+
+        let error = Hpke.encrypt(&key, b"hello").unwrap_err();
+
+        assert_eq!(error, Error::Key);
+    }
+
+    #[test]
+    fn hpke_encrypt_rejects_unknown_label() {
+        let error = Hpke.encrypt(&[7; 35], b"hello").unwrap_err();
+
+        assert_eq!(error, Error::Key);
+    }
+
+    #[test]
+    fn hpke_decrypt_rejects_unknown_label() {
+        let error = Hpke.decrypt(&[7; 35], b"").unwrap_err();
+
+        assert_eq!(error, Error::Key);
+    }
 
     // Note: We can't really test encryption alone, because the result
     // is not deteministic (the nonce prevents identical plaintexts from
@@ -230,10 +365,10 @@ pub mod tests {
 
     #[test]
     fn hpke_encrypt_decrypt_roundtrip() {
-        let public_key = "lNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
+        let public_key = "pubklNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
             .base64_decode()
             .unwrap();
-        let private_key = "caEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
+        let private_key = "privcaEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
             .base64_decode()
             .unwrap();
         let plaintext = b"hello, world!";
@@ -248,10 +383,10 @@ pub mod tests {
 
     #[test]
     fn hpke_encrypt_decrypt_streaming_roundtrip_shorter_than_a_chunk() {
-        let public_key = "lNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
+        let public_key = "pubklNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
             .base64_decode()
             .unwrap();
-        let private_key = "caEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
+        let private_key = "privcaEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
             .base64_decode()
             .unwrap();
         let plaintext = b"hello, world!";
@@ -277,10 +412,10 @@ pub mod tests {
 
     #[test]
     fn hpke_encrypt_decrypt_streaming_roundtrip_same_length_as_a_chunk() {
-        let public_key = "lNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
+        let public_key = "pubklNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
             .base64_decode()
             .unwrap();
-        let private_key = "caEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
+        let private_key = "privcaEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
             .base64_decode()
             .unwrap();
         let mut plaintext = b"hello, world!".repeat(315);
@@ -307,10 +442,10 @@ pub mod tests {
 
     #[test]
     fn hpke_encrypt_decrypt_streaming_roundtrip_longer_than_a_chunk() {
-        let public_key = "lNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
+        let public_key = "pubklNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
             .base64_decode()
             .unwrap();
-        let private_key = "caEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
+        let private_key = "privcaEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
             .base64_decode()
             .unwrap();
         let plaintext = b"hello, world!".repeat(320);
@@ -336,10 +471,10 @@ pub mod tests {
 
     #[test]
     fn hpke_decrypt_rejects_truncated_message() {
-        let public_key = "lNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
+        let public_key = "pubklNLRjAfH2i8QfgEBmkwb9DyigB6mFae94FYCx46qij0"
             .base64_decode()
             .unwrap();
-        let private_key = "caEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
+        let private_key = "privcaEdcM9zySxJCc+HBD7QzzpJwBVWm2BcGyBMoGETi+g"
             .base64_decode()
             .unwrap();
         let encrypted = Hpke.encrypt(&public_key, &[b'a'; 10_000]).unwrap();

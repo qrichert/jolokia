@@ -16,8 +16,8 @@ fn hpke_keygen() {
     let pubkey = pubkey.base64_decode().unwrap();
     let privkey = privkey.base64_decode().unwrap();
 
-    assert_eq!(pubkey.len(), 32);
-    assert_eq!(privkey.len(), 32);
+    assert_eq!(pubkey.len(), 35);
+    assert_eq!(privkey.len(), 35);
 }
 
 #[test]
@@ -27,7 +27,7 @@ fn hpke_encrypt() {
         "-a",
         "hpke",
         "-k",
-        "QfSivWNCgT8oeOoTuAWK4cat1PpSCU1GhxXwcfxjlFE",
+        "pubkQfSivWNCgT8oeOoTuAWK4cat1PpSCU1GhxXwcfxjlFE",
         "lorem ipsum dolor sit amet",
     ]);
 
@@ -39,13 +39,30 @@ fn hpke_encrypt() {
 }
 
 #[test]
+fn hpke_encrypt_with_private_key_keeps_file() {
+    let file = get_test_file("hpke_encrypt_with_private_key_keeps_file");
+    let file_path = file.to_string_lossy();
+    let checksum_initial = checksum(&file);
+    let output = run(&["keygen", "-a", "hpke"]);
+    let (_, privkey) = output.stdout.split_once('\n').unwrap();
+
+    let output = run(&[
+        "encrypt", "-a", "hpke", "-k", privkey, "-f", &file_path, "-i",
+    ]);
+
+    assert_eq!(output.exit_code, 1);
+    assert!(output.stderr.contains("This is a private key"));
+    assert_eq!(checksum(&file), checksum_initial);
+}
+
+#[test]
 fn hpke_decrypt() {
     let output = run(&[
         "decrypt",
         "-a",
         "hpke",
         "-k",
-        "KkQpXGsXQTmGD0UI0Z8wejnmw8UAg+YRMgviV1x+abA",
+        "privKkQpXGsXQTmGD0UI0Z8wejnmw8UAg+YRMgviV1x+abA",
         "SFBLRQEAIH9VmJPW5MaY9N0m/3CNQ11oDEW/NwV4cSMrHi06Ja0VQ0gyMAEVVwLOtpK65rbgxy/Nu8EUkFZPE644Li0QyFSNeU8Z0JJ4gGBdnoGv/c/bZ6J2kp5Jq4f0Axsqh3aiGDEu",
     ]);
 
