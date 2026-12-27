@@ -1,7 +1,7 @@
 mod cmd;
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 use std::{env, fs, process};
@@ -103,11 +103,51 @@ fn is_input_file_used_for_output(args: &cli::Args) -> bool {
     else {
         return false;
     };
-    let (Ok(input_file), Ok(output_file)) = (input_file.canonicalize(), output_file.canonicalize())
-    else {
-        return false;
+    let is_same_canonical_path = matches!(
+        (input_file.canonicalize(), output_file.canonicalize()),
+        (Ok(input_file), Ok(output_file)) if input_file == output_file
+    );
+    // SECURITY: Compare the paths as given too. Resolving them fails
+    // below a parent folder we can't search, where the files can still
+    // be opened, and `File::create()` would empty the input before it
+    // is read.
+    is_same_canonical_path || may_be_same_regular_file(input_file, output_file)
+}
+
+/// Whether both paths may lead to the same regular file, as hard links
+/// do.
+///
+/// It is `true` when unsure, since the in-place path that follows is
+/// safe for any output file, and fails if the error lasts.
+#[cfg(unix)]
+fn may_be_same_regular_file(file_a: &Path, file_b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let is_missing = |metadata: &io::Result<fs::Metadata>| {
+        metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     };
-    input_file == output_file
+
+    match (fs::metadata(file_a), fs::metadata(file_b)) {
+        (Ok(file_a), Ok(file_b)) => {
+            // Regular files only: `/dev/stdin` and `/dev/stdout` can
+            // lead to the same terminal, and writing to it doesn't
+            // overwrite the input.
+            file_a.is_file() && file_a.dev() == file_b.dev() && file_a.ino() == file_b.ino()
+        }
+        // A missing file can't be the other one.
+        (file_a, file_b) if is_missing(&file_a) || is_missing(&file_b) => false,
+        // SECURITY: Other errors can be transient (e.g. I/O errors), and
+        // `File::create()` would empty the input if both paths lead to
+        // it.
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn may_be_same_regular_file(_file_a: &Path, _file_b: &Path) -> bool {
+    false
 }
 
 fn get_key_or_default(args: &cli::Args, algorithm: cli::Algorithm) -> SecretSlice<u8> {
@@ -204,8 +244,9 @@ fn get_temporary_file_or_exit(args: &cli::Args) -> Box<dyn Write> {
         is_input_file_used_for_output(args),
         "Should only get called if in-place ciphering."
     );
+    let resolved_file = resolve_output_file_or_exit(args);
     let tmp_file = build_temporary_file_path(args);
-    let f = match fs::File::create(&tmp_file) {
+    let f = match create_temporary_file(&tmp_file) {
         Ok(f) => f,
         Err(reason) => {
             eprintln!(
@@ -216,8 +257,63 @@ fn get_temporary_file_or_exit(args: &cli::Args) -> Box<dyn Write> {
             process::exit(1);
         }
     };
+    if let Err(reason) = copy_owner_and_permissions(resolved_file, &f) {
+        remove_temporary_file(args);
+        let cli::Output::File(ref file) = args.output else {
+            unreachable!("if in-place, it's necessarily a file");
+        };
+        eprintln!(
+            "{error}: Could not keep the owner and permissions of '{}': {reason}.",
+            file.display(),
+            error = ui::Color::error("error")
+        );
+        process::exit(1);
+    }
     let writer = io::BufWriter::new(f);
     Box::new(writer)
+}
+
+fn create_temporary_file(tmp_file: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    // Never empty an existing file, and never keep its mode.
+    options.write(true).create_new(true);
+    // SECURITY: Others can't open the temporary file before it gets the
+    // permissions of the file it replaces, since an open file stays
+    // readable after a change of mode.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(tmp_file)
+}
+
+/// Give the temporary file the owner, group and permissions of the file
+/// it replaces.
+///
+/// It fails on another user's file, unless running as root. ACLs,
+/// extended attributes and other hard links to the file are lost.
+#[cfg(unix)]
+fn copy_owner_and_permissions(file: &Path, tmp_file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+
+    let metadata = fs::metadata(file)?;
+    let mut permissions = metadata.permissions();
+    fchown(tmp_file, Some(metadata.uid()), None)?;
+    if fchown(tmp_file, None, Some(metadata.gid())).is_err() {
+        // SECURITY: The temporary file keeps the group it was created
+        // with (the folder's or ours), which must not get the access of
+        // the file's group.
+        permissions.set_mode(permissions.mode() & !0o070);
+    }
+    // This includes the setuid and setgid bits, which writing to the
+    // file clears, unless running as root.
+    tmp_file.set_permissions(permissions)
+}
+
+/// Give the temporary file the permissions of the file it replaces.
+///
+/// The owner is not kept outside Unix.
+#[cfg(not(unix))]
+fn copy_owner_and_permissions(file: &Path, tmp_file: &fs::File) -> io::Result<()> {
+    tmp_file.set_permissions(fs::metadata(file)?.permissions())
 }
 
 fn override_output_file_with_temporary_file_or_exit(args: &cli::Args) {
@@ -229,7 +325,7 @@ fn override_output_file_with_temporary_file_or_exit(args: &cli::Args) {
         unreachable!("if in-place, it's necessarily a file");
     };
     let tmp_file = build_temporary_file_path(args);
-    if let Err(reason) = std::fs::rename(tmp_file, file) {
+    if let Err(reason) = std::fs::rename(tmp_file, resolve_output_file_or_exit(args)) {
         remove_temporary_file(args);
         eprintln!(
             "{error}: Could not override '{}': {reason}.",
@@ -258,11 +354,9 @@ fn build_temporary_file_path(args: &cli::Args) -> PathBuf {
     // File name can't change from create to rename or removal.
     static EXTENSION: OnceLock<String> = OnceLock::new();
 
-    let cli::Output::File(ref file) = args.output else {
-        unreachable!("if in-place, it's necessarily a file");
-    };
-
-    file.with_extension(EXTENSION.get_or_init(|| {
+    // Next to the file it replaces, so the rename stays on one
+    // filesystem.
+    resolve_output_file_or_exit(args).with_extension(EXTENSION.get_or_init(|| {
         let mut extension = env!("CARGO_CRATE_NAME").to_string();
         if let Ok(timestamp) = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -272,6 +366,32 @@ fn build_temporary_file_path(args: &cli::Args) -> PathBuf {
         }
         extension
     }))
+}
+
+/// Resolve the symlinks in the output file's path, so that in-place
+/// ciphering replaces the file a link points to, and keeps the link.
+///
+/// Exits if the path can't be resolved, since replacing a link would
+/// leave the file it points to unchanged.
+fn resolve_output_file_or_exit(args: &cli::Args) -> &'static Path {
+    // Path can't change from create to rename or removal.
+    static OUTPUT_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+    let cli::Output::File(ref file) = args.output else {
+        unreachable!("if in-place, it's necessarily a file");
+    };
+
+    OUTPUT_FILE.get_or_init(|| match file.canonicalize() {
+        Ok(file) => file,
+        Err(reason) => {
+            eprintln!(
+                "{error}: Could not resolve the path of '{}': {reason}.",
+                file.display(),
+                error = ui::Color::error("error")
+            );
+            process::exit(1);
+        }
+    })
 }
 
 fn short_help() {

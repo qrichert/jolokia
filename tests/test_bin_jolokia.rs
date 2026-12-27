@@ -3,6 +3,8 @@ mod utils;
 use std::fs;
 use std::path::Path;
 
+#[cfg(unix)]
+use utils::get_text_file;
 use utils::{FIXTURES_DIR, checksum, run};
 
 #[test]
@@ -115,4 +117,171 @@ fn failed_in_place_leaves_no_temporary_file() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     assert_eq!(file_names, ["chat.webp"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_keeps_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = get_text_file("in_place_keeps_file_mode");
+    let file_path = file.to_string_lossy().to_string();
+    // No umask gives a new file the execute bit.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o740)).unwrap();
+
+    // Encrypt file in-place.
+    let output = run(&["encrypt", "-a", "rot", "-f", &file_path, "-i"]);
+    dbg!(&output);
+
+    assert_eq!(output.exit_code, 0);
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o740);
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_keeps_file_group() {
+    use std::os::unix::fs::{MetadataExt, chown};
+
+    // Work in an empty folder, so the file has the group a new file
+    // gets there.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("in_place_keeps_file_group");
+    _ = fs::remove_dir_all(&folder);
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("lorem.txt");
+    fs::copy(Path::new(FIXTURES_DIR).join("lorem.txt"), &file).unwrap();
+    let file_path = file.to_string_lossy().to_string();
+
+    let new_file_group = fs::metadata(&file).unwrap().gid();
+    let Some(group) = get_group_ids()
+        .into_iter()
+        .find(|&group| group != new_file_group)
+    else {
+        eprintln!("Skipped: no other group to move the file to.");
+        return;
+    };
+    chown(&file, None, Some(group)).unwrap();
+
+    // Encrypt file in-place.
+    let output = run(&["encrypt", "-a", "rot", "-f", &file_path, "-i"]);
+    dbg!(&output);
+
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(fs::metadata(&file).unwrap().gid(), group);
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_through_symlink_replaces_target() {
+    let target = get_text_file("in_place_through_symlink_replaces_target");
+    let checksum_original = checksum(&target);
+    let link = target.with_file_name("in_place_through_symlink_replaces_target_link.txt");
+    _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let link_path = link.to_string_lossy().to_string();
+
+    // Encrypt link in-place.
+    let output = run(&["encrypt", "-a", "rot", "-f", &link_path, "-i"]);
+    dbg!(&output);
+
+    assert_eq!(output.exit_code, 0);
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    // Decrypt target in-place.
+    let target_path = target.to_string_lossy().to_string();
+    let output = run(&["decrypt", "-a", "rot", "-f", &target_path, "-i"]);
+    dbg!(&output);
+
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(checksum(&target), checksum_original);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_to_hard_link_of_input_keeps_input() {
+    let file = get_text_file("output_to_hard_link_of_input_keeps_input");
+    let checksum_original = checksum(&file);
+    let file_path = file.to_string_lossy().to_string();
+    let hard_link = file.with_file_name("output_to_hard_link_of_input_keeps_input_link.txt");
+    _ = fs::remove_file(&hard_link);
+    fs::hard_link(&file, &hard_link).unwrap();
+    let hard_link_path = hard_link.to_string_lossy().to_string();
+
+    // Encrypt file to its hard link.
+    let output = run(&[
+        "encrypt",
+        "-a",
+        "rot",
+        "-f",
+        &file_path,
+        "-o",
+        &hard_link_path,
+    ]);
+    dbg!(&output);
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(checksum(&file), checksum_original);
+
+    // Decrypt hard link in-place.
+    let output = run(&["decrypt", "-a", "rot", "-f", &hard_link_path, "-i"]);
+    dbg!(&output);
+
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(checksum(&hard_link), checksum_original);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_to_hard_link_of_input_in_unresolvable_folder_keeps_input() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Paths can't be resolved below a parent folder we can't search,
+    // but files can still be opened from inside.
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("output_to_hard_link_of_input_in_unresolvable_folder_keeps_input");
+    let folder = parent.join("folder");
+    _ = fs::set_permissions(&parent, fs::Permissions::from_mode(0o700));
+    _ = fs::remove_dir_all(&parent);
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("lorem.txt");
+    fs::copy(Path::new(FIXTURES_DIR).join("lorem.txt"), &file).unwrap();
+    let checksum_original = checksum(&file);
+    fs::hard_link(&file, folder.join("link.txt")).unwrap();
+    if fs::metadata(&file).unwrap().uid() == 0 {
+        eprintln!("Skipped: root can search any folder.");
+        return;
+    }
+
+    // Encrypt file to its hard link, from inside the folder. The folder
+    // can't be entered once the parent can't be searched, so the shell
+    // enters it first.
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(r#"cd "$1" && chmod 600 "$2" && "$3" encrypt -a rot -f lorem.txt -o link.txt"#)
+        .arg("sh")
+        .arg(&folder)
+        .arg(&parent)
+        .arg(env!("CARGO_BIN_EXE_jolokia"))
+        .output()
+        .unwrap();
+    dbg!(&output);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    // Shows the shell got to the command.
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Could not resolve the path of 'link.txt'")
+    );
+    assert_eq!(checksum(&file), checksum_original);
+}
+
+/// The IDs of the groups we're in, as `id -G` lists them.
+#[cfg(unix)]
+fn get_group_ids() -> Vec<u32> {
+    let output = std::process::Command::new("id").arg("-G").output().unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|group| group.parse().unwrap())
+        .collect()
 }
