@@ -2,7 +2,6 @@ mod cmd;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::SystemTime;
 use std::{env, fs, process};
 
@@ -13,10 +12,8 @@ use jolokia::traits::{Cipher, GeneratedKey};
 
 use cmd::{cli, ui};
 
-// TODO: This deserves refactoring. Error handling is inconsistent, and
-// `if is_in_place` logic is brittle because correctness is not enforced
-// by the compiler. But it's fine for now as long as we don't add new
-// features.
+// TODO: This deserves refactoring. Error handling is inconsistent. But
+// it's fine for now as long as we don't add new features.
 
 fn main() {
     let args = match cli::Args::build_from_args(env::args().skip(1)) {
@@ -63,45 +60,39 @@ fn execute_command(command: cli::Command, args: &cli::Args) -> Result<(), String
     match command {
         cli::Command::KeyGen => cmd::keygen(cipher.as_ref(), io::stdout(), add_newline),
         cli::Command::Encrypt | cli::Command::Decrypt => {
-            let is_in_place = is_input_file_used_for_output(args);
+            let in_place_output = get_in_place_output(args);
 
             let cipher = cipher.as_ref();
             let key = get_key_or_default(args, algorithm);
             let message = get_message_or_exit(args);
-            let output = if is_in_place {
-                get_temporary_file_or_exit(args)
-            } else {
-                get_output_or_exit(args)
-            };
 
             let key = key.expose_secret();
-            let result = if command == cli::Command::Encrypt {
-                cmd::encrypt(cipher, key, message, output, args.raw, add_newline)
-            } else {
-                cmd::decrypt(cipher, key, message, output, args.raw)
+            let execute_cipher = |output: &mut dyn Write| {
+                if command == cli::Command::Encrypt {
+                    cmd::encrypt(cipher, key, message, output, args.raw, add_newline)
+                } else {
+                    cmd::decrypt(cipher, key, message, output, args.raw)
+                }
             };
 
-            // SECURITY: The temporary file may hold part of the
-            // plaintext, which a failed command must not leave behind.
-            if is_in_place && result.is_err() {
-                remove_temporary_file(args);
+            if let Some(output_file) = in_place_output {
+                let in_place_file = InPlaceFile::create(output_file)?;
+                execute_cipher(&mut in_place_file.writer())?;
+                in_place_file.replace()
+            } else {
+                execute_cipher(&mut get_output_or_exit(args))
             }
-            result?;
-
-            if is_in_place {
-                override_output_file_with_temporary_file_or_exit(args);
-            }
-
-            Ok(())
         }
     }
 }
 
-fn is_input_file_used_for_output(args: &cli::Args) -> bool {
+/// Get the output file if it may be the input file too, so that the
+/// output must replace it once the input is read.
+fn get_in_place_output(args: &cli::Args) -> Option<&Path> {
     let (Some(cli::Message::File(input_file)), cli::Output::File(output_file)) =
         (&args.message, &args.output)
     else {
-        return false;
+        return None;
     };
     let is_same_canonical_path = matches!(
         (input_file.canonicalize(), output_file.canonicalize()),
@@ -111,7 +102,8 @@ fn is_input_file_used_for_output(args: &cli::Args) -> bool {
     // below a parent folder we can't search, where the files can still
     // be opened, and `File::create()` would empty the input before it
     // is read.
-    is_same_canonical_path || may_be_same_regular_file(input_file, output_file)
+    (is_same_canonical_path || may_be_same_regular_file(input_file, output_file))
+        .then_some(output_file.as_path())
 }
 
 /// Whether both paths may lead to the same regular file, as hard links
@@ -239,38 +231,92 @@ fn get_output_or_exit(args: &cli::Args) -> Box<dyn Write> {
     }
 }
 
-fn get_temporary_file_or_exit(args: &cli::Args) -> Box<dyn Write> {
-    debug_assert!(
-        is_input_file_used_for_output(args),
-        "Should only get called if in-place ciphering."
-    );
-    let resolved_file = resolve_output_file_or_exit(args);
-    let tmp_file = build_temporary_file_path(args);
-    let f = match create_temporary_file(&tmp_file) {
-        Ok(f) => f,
-        Err(reason) => {
-            eprintln!(
-                "{error}: Could not open file for writing '{}': {reason}.",
-                tmp_file.display(),
-                error = ui::Color::error("error")
-            );
-            process::exit(1);
-        }
-    };
-    if let Err(reason) = copy_owner_and_permissions(resolved_file, &f) {
-        remove_temporary_file(args);
-        let cli::Output::File(ref file) = args.output else {
-            unreachable!("if in-place, it's necessarily a file");
+/// A temporary file that replaces the output file once the command has
+/// written all of its output to it, since the output file may be the
+/// input file.
+///
+/// Dropped before that, it is removed. If jolokia is killed before, the
+/// output file is unchanged (the replacing rename is atomic), and the
+/// temporary file is left next to it.
+struct InPlaceFile {
+    /// The output file with symlinks resolved, so that the file a link
+    /// points to is replaced, and the link kept.
+    file: PathBuf,
+    /// The output file as given, for error messages.
+    given_file: PathBuf,
+    tmp_file: PathBuf,
+    tmp_handle: fs::File,
+    is_replaced: bool,
+}
+
+impl InPlaceFile {
+    fn create(file: &Path) -> Result<Self, String> {
+        // Refuse a path that can't be resolved, since replacing a link
+        // would leave the file it points to unchanged.
+        let resolved_file = file.canonicalize().map_err(|reason| {
+            format!(
+                "Could not resolve the path of '{}': {reason}",
+                file.display()
+            )
+        })?;
+        let tmp_file = build_temporary_file_path(&resolved_file);
+        let tmp_handle = create_temporary_file(&tmp_file).map_err(|reason| {
+            format!(
+                "Could not open file for writing '{}': {reason}",
+                tmp_file.display()
+            )
+        })?;
+
+        // From here on, dropping it removes the temporary file.
+        let in_place_file = Self {
+            file: resolved_file,
+            given_file: file.to_path_buf(),
+            tmp_file,
+            tmp_handle,
+            is_replaced: false,
         };
-        eprintln!(
-            "{error}: Could not keep the owner and permissions of '{}': {reason}.",
-            file.display(),
-            error = ui::Color::error("error")
-        );
-        process::exit(1);
+        copy_owner_and_permissions(&in_place_file.file, &in_place_file.tmp_handle).map_err(
+            |reason| {
+                format!(
+                    "Could not keep the owner and permissions of '{}': {reason}",
+                    file.display()
+                )
+            },
+        )?;
+        Ok(in_place_file)
     }
-    let writer = io::BufWriter::new(f);
-    Box::new(writer)
+
+    fn writer(&self) -> io::BufWriter<&fs::File> {
+        io::BufWriter::new(&self.tmp_handle)
+    }
+
+    /// Replace the output file with the temporary file.
+    fn replace(mut self) -> Result<(), String> {
+        fs::rename(&self.tmp_file, &self.file).map_err(|reason| {
+            format!(
+                "Could not override '{}': {reason}",
+                self.given_file.display()
+            )
+        })?;
+        self.is_replaced = true;
+        Ok(())
+    }
+}
+
+impl Drop for InPlaceFile {
+    fn drop(&mut self) {
+        // SECURITY: The temporary file may hold part of the plaintext,
+        // which a failed command must not leave behind.
+        if !self.is_replaced
+            && let Err(reason) = fs::remove_file(&self.tmp_file)
+        {
+            eprintln!(
+                "{warning}: Could not remove '{}': {reason}.",
+                self.tmp_file.display(),
+                warning = ui::Color::warning("warning")
+            );
+        }
+    }
 }
 
 fn create_temporary_file(tmp_file: &Path) -> io::Result<fs::File> {
@@ -316,82 +362,17 @@ fn copy_owner_and_permissions(file: &Path, tmp_file: &fs::File) -> io::Result<()
     tmp_file.set_permissions(fs::metadata(file)?.permissions())
 }
 
-fn override_output_file_with_temporary_file_or_exit(args: &cli::Args) {
-    debug_assert!(
-        is_input_file_used_for_output(args),
-        "Should only get called if in-place ciphering."
-    );
-    let cli::Output::File(ref file) = args.output else {
-        unreachable!("if in-place, it's necessarily a file");
-    };
-    let tmp_file = build_temporary_file_path(args);
-    if let Err(reason) = std::fs::rename(tmp_file, resolve_output_file_or_exit(args)) {
-        remove_temporary_file(args);
-        eprintln!(
-            "{error}: Could not override '{}': {reason}.",
-            file.display(),
-            error = ui::Color::error("error")
-        );
-        process::exit(1);
+fn build_temporary_file_path(file: &Path) -> PathBuf {
+    let mut extension = env!("CARGO_CRATE_NAME").to_string();
+    if let Ok(timestamp) = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|t| t.as_micros())
+    {
+        extension = format!("{timestamp}.{extension}");
     }
-}
-
-fn remove_temporary_file(args: &cli::Args) {
-    let tmp_file = build_temporary_file_path(args);
-    if let Err(reason) = fs::remove_file(&tmp_file) {
-        eprintln!(
-            "{warning}: Could not remove '{}': {reason}.",
-            tmp_file.display(),
-            warning = ui::Color::warning("warning")
-        );
-    }
-}
-
-// TODO: Not good that we need to call this more than once, refactoring
-// would do some good. This whole in-place thing doesn't "fit in" with
-// the current design, it's too crafty.
-fn build_temporary_file_path(args: &cli::Args) -> PathBuf {
-    // File name can't change from create to rename or removal.
-    static EXTENSION: OnceLock<String> = OnceLock::new();
-
     // Next to the file it replaces, so the rename stays on one
     // filesystem.
-    resolve_output_file_or_exit(args).with_extension(EXTENSION.get_or_init(|| {
-        let mut extension = env!("CARGO_CRATE_NAME").to_string();
-        if let Ok(timestamp) = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|t| t.as_micros())
-        {
-            extension = format!("{timestamp}.{extension}");
-        }
-        extension
-    }))
-}
-
-/// Resolve the symlinks in the output file's path, so that in-place
-/// ciphering replaces the file a link points to, and keeps the link.
-///
-/// Exits if the path can't be resolved, since replacing a link would
-/// leave the file it points to unchanged.
-fn resolve_output_file_or_exit(args: &cli::Args) -> &'static Path {
-    // Path can't change from create to rename or removal.
-    static OUTPUT_FILE: OnceLock<PathBuf> = OnceLock::new();
-
-    let cli::Output::File(ref file) = args.output else {
-        unreachable!("if in-place, it's necessarily a file");
-    };
-
-    OUTPUT_FILE.get_or_init(|| match file.canonicalize() {
-        Ok(file) => file,
-        Err(reason) => {
-            eprintln!(
-                "{error}: Could not resolve the path of '{}': {reason}.",
-                file.display(),
-                error = ui::Color::error("error")
-            );
-            process::exit(1);
-        }
-    })
+    file.with_extension(extension)
 }
 
 fn short_help() {
@@ -574,4 +555,39 @@ Compression:
 
 fn version() {
     println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_place_file_failed_replace_removes_temporary_file() {
+        // Work in an empty folder, to see every file left behind. It is
+        // unique to this run, since another one may share the system's
+        // temporary folder.
+        let folder = env::temp_dir().join(format!(
+            "jolokia_in_place_file_failed_replace_{}",
+            process::id()
+        ));
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("lorem.txt");
+        fs::write(&file, "lorem ipsum").unwrap();
+
+        let in_place_file = InPlaceFile::create(&file).unwrap();
+        // A file can't replace a folder.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let error = in_place_file.replace().unwrap_err();
+
+        assert!(error.starts_with(&format!("Could not override '{}'", file.display())));
+        assert!(file.is_dir());
+        let file_names: Vec<String> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(file_names, ["lorem.txt"]);
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }
