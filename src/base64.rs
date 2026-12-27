@@ -100,25 +100,43 @@ impl<W: Write> Write for Base64Sink<'_, W> {
     }
 }
 
-struct NewlineTrimmer<'a, R: Read> {
+/// When read from, it removes the ASCII whitespace before and after the
+/// input (e.g. a Windows line ending, or a space left by copy-pasting).
+///
+/// Whitespace inside the input is refused, by the base64 decoder, or by
+/// the trimmer when a read happens to end with it.
+struct WhitespaceTrimmer<'a, R: Read> {
     reader: &'a mut R,
+    is_at_start: bool,
     is_trimmed: bool,
 }
 
-impl<'a, R: Read> NewlineTrimmer<'a, R> {
+impl<'a, R: Read> WhitespaceTrimmer<'a, R> {
     fn new(reader: &'a mut R) -> Self {
         Self {
             reader,
+            is_at_start: true,
             is_trimmed: false,
         }
     }
 }
 
-impl<T: Read> Read for NewlineTrimmer<'_, T> {
+impl<T: Read> Read for WhitespaceTrimmer<'_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut n = self.reader.read(buf)?;
             let is_eof = n == 0;
+
+            if self.is_at_start {
+                let start = buf[..n]
+                    .iter()
+                    .take_while(|c| c.is_ascii_whitespace())
+                    .count();
+                buf.copy_within(start..n, 0);
+                n -= start;
+                // Reading nothing but whitespace leaves us at the start.
+                self.is_at_start = n == 0;
+            }
 
             if self.is_trimmed {
                 // Trimming is only allowed _once_ at the end.
@@ -127,25 +145,25 @@ impl<T: Read> Read for NewlineTrimmer<'_, T> {
                 // trimming. This is an error in the input, unless:
                 //
                 // - We read 0 bytes (EOF).
-                // - We read more `\n`s.
+                // - We read more whitespace.
                 //
                 // Anything else is invalid.
-                if buf[..n].iter().any(|&c| c != b'\n') {
+                if buf[..n].iter().any(|c| !c.is_ascii_whitespace()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "Unexpected data after final newline",
+                        "Unexpected data after trailing whitespace",
                     ));
                 }
             }
 
-            // Trim trailing `\n`s and remember it.
-            while n > 0 && buf[n - 1] == b'\n' {
+            // Trim trailing whitespace and remember it.
+            while n > 0 && buf[n - 1].is_ascii_whitespace() {
                 n -= 1;
                 self.is_trimmed = true;
             }
 
             // Returning 0 means EOF, so after reading nothing but
-            // `\n`s, keep reading. Otherwise, whatever follows them
+            // whitespace, keep reading. Otherwise, whatever follows it
             // would be ignored instead of being an error.
             if n > 0 || is_eof {
                 return Ok(n);
@@ -156,13 +174,13 @@ impl<T: Read> Read for NewlineTrimmer<'_, T> {
 
 /// When read from, it decodes base64 as bytes.
 pub struct Base64Source<'a, R: Read> {
-    decoder: DecoderReader<'a, engine::GeneralPurpose, NewlineTrimmer<'a, R>>,
+    decoder: DecoderReader<'a, engine::GeneralPurpose, WhitespaceTrimmer<'a, R>>,
 }
 
 impl<'a, R: Read> Base64Source<'a, R> {
     pub fn new(reader: &'a mut R) -> Self {
-        let newline_stripper = NewlineTrimmer::new(reader);
-        let decoder = DecoderReader::new(newline_stripper, &BASE64_STANDARD_NO_PAD);
+        let whitespace_trimmer = WhitespaceTrimmer::new(reader);
+        let decoder = DecoderReader::new(whitespace_trimmer, &BASE64_STANDARD_NO_PAD);
         Self { decoder }
     }
 }
@@ -324,7 +342,10 @@ pub mod tests {
 
         let error = base64_source.read_to_end(&mut Vec::new()).unwrap_err();
 
-        assert_eq!(error.to_string(), "Unexpected data after final newline");
+        assert_eq!(
+            error.to_string(),
+            "Unexpected data after trailing whitespace"
+        );
     }
 
     #[test]
@@ -337,5 +358,72 @@ pub mod tests {
         base64_source.read_to_end(&mut decoded).unwrap();
 
         assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn base64_source_accepts_windows_line_ending() {
+        let mut encoded = b"aGVsbG8\r\n".as_slice();
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let mut decoded = Vec::new();
+        base64_source.read_to_end(&mut decoded).unwrap();
+
+        assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn base64_source_accepts_surrounding_whitespace() {
+        let mut encoded = b"\n \taGVsbG8 \t\n".as_slice();
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let mut decoded = Vec::new();
+        base64_source.read_to_end(&mut decoded).unwrap();
+
+        assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn base64_source_accepts_separately_read_leading_whitespace() {
+        // `chain()` makes each part a read of its own.
+        let mut encoded = b"\n".chain(b" \n".as_slice()).chain(b"aGVsbG8".as_slice());
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let mut decoded = Vec::new();
+        base64_source.read_to_end(&mut decoded).unwrap();
+
+        assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn base64_source_accepts_separately_read_trailing_whitespace() {
+        // `chain()` makes each part a read of its own.
+        let mut encoded = b"aGVsbG8 ".chain(b"\t\r\n".as_slice());
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let mut decoded = Vec::new();
+        base64_source.read_to_end(&mut decoded).unwrap();
+
+        assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn base64_source_accepts_whitespace_only_input() {
+        let mut encoded = b" \r\n".as_slice();
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let mut decoded = Vec::new();
+        base64_source.read_to_end(&mut decoded).unwrap();
+
+        assert_eq!(decoded, b"");
+    }
+
+    #[test]
+    fn base64_source_rejects_whitespace_inside() {
+        let mut encoded = b"aGVs bG8".as_slice();
+        let mut base64_source = Base64Source::new(&mut encoded);
+
+        let error = base64_source.read_to_end(&mut Vec::new()).unwrap_err();
+
+        assert_eq!(error.to_string(), "Invalid symbol 32, offset 4.");
     }
 }
