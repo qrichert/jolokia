@@ -292,12 +292,18 @@ impl InPlaceFile {
 
     /// Replace the output file with the temporary file.
     fn replace(mut self) -> Result<(), String> {
-        fs::rename(&self.tmp_file, &self.file).map_err(|reason| {
+        let override_error = |reason: io::Error| {
             format!(
                 "Could not override '{}': {reason}",
                 self.given_file.display()
             )
-        })?;
+        };
+        // The output must reach the disk before the rename does, or a
+        // power loss or kernel crash can leave the file empty or partial
+        // on some filesystems. Losing the rename instead leaves the old
+        // file.
+        self.tmp_handle.sync_all().map_err(override_error)?;
+        fs::rename(&self.tmp_file, &self.file).map_err(override_error)?;
         self.is_replaced = true;
         Ok(())
     }
