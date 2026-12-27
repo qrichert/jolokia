@@ -75,11 +75,18 @@ fn execute_command(command: cli::Command, args: &cli::Args) -> Result<(), String
             };
 
             let key = key.expose_secret();
-            if command == cli::Command::Encrypt {
-                cmd::encrypt(cipher, key, message, output, args.raw, add_newline)?;
-            } else if command == cli::Command::Decrypt {
-                cmd::decrypt(cipher, key, message, output, args.raw)?;
+            let result = if command == cli::Command::Encrypt {
+                cmd::encrypt(cipher, key, message, output, args.raw, add_newline)
+            } else {
+                cmd::decrypt(cipher, key, message, output, args.raw)
+            };
+
+            // SECURITY: The temporary file may hold part of the
+            // plaintext, which a failed command must not leave behind.
+            if is_in_place && result.is_err() {
+                remove_temporary_file(args);
             }
+            result?;
 
             if is_in_place {
                 override_output_file_with_temporary_file_or_exit(args);
@@ -223,6 +230,7 @@ fn override_output_file_with_temporary_file_or_exit(args: &cli::Args) {
     };
     let tmp_file = build_temporary_file_path(args);
     if let Err(reason) = std::fs::rename(tmp_file, file) {
+        remove_temporary_file(args);
         eprintln!(
             "{error}: Could not override '{}': {reason}.",
             file.display(),
@@ -232,11 +240,22 @@ fn override_output_file_with_temporary_file_or_exit(args: &cli::Args) {
     }
 }
 
-// TODO: Not good that we need to call this twice, refactoring would do
-// some good. This whole in-place thing doesn't "fit in" with the
-// current design, it's too crafty.
+fn remove_temporary_file(args: &cli::Args) {
+    let tmp_file = build_temporary_file_path(args);
+    if let Err(reason) = fs::remove_file(&tmp_file) {
+        eprintln!(
+            "{warning}: Could not remove '{}': {reason}.",
+            tmp_file.display(),
+            warning = ui::Color::warning("warning")
+        );
+    }
+}
+
+// TODO: Not good that we need to call this more than once, refactoring
+// would do some good. This whole in-place thing doesn't "fit in" with
+// the current design, it's too crafty.
 fn build_temporary_file_path(args: &cli::Args) -> PathBuf {
-    // File name can't change from create to rename.
+    // File name can't change from create to rename or removal.
     static EXTENSION: OnceLock<String> = OnceLock::new();
 
     let cli::Output::File(ref file) = args.output else {
